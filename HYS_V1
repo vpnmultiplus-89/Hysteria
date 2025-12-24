@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==========================================
+# Hysteria v1 (LEGACY) + UDP Forward Installer
+# - No v2, no GitHub API check
+# - Listen: LISTEN_PORT (default 36712)
+# - Forward: UDP FORWARD_FROM-FORWARD_TO -> LISTEN_PORT (default 10000-65000 -> 36712)
+# - Systemd service: hysteria.service
+# ==========================================
+
+# --------- DEFAULTS (edit if you want) ----------
+DOMAIN="${DOMAIN:-xsockscore.tunnel.com}"
+LISTEN_PORT="${LISTEN_PORT:-36712}"
+FORWARD_FROM="${FORWARD_FROM:-10000}"
+FORWARD_TO="${FORWARD_TO:-65000}"
+
+OBFS="${OBFS:-test}"
+PASSWORD="${PASSWORD:-test}"
+
+UP_MBPS="${UP_MBPS:-100}"
+DOWN_MBPS="${DOWN_MBPS:-100}"
+
+PIN_VERSION="${PIN_VERSION:-v1.3.5}"
+# ------------------------------------------------
+
+HYSTERIA_BIN="/usr/local/bin/hysteria"
+CONFIG_DIR="/etc/hysteria"
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+CERT_FILE="${CONFIG_DIR}/hysteria.server.crt"
+KEY_FILE="${CONFIG_DIR}/hysteria.server.key"
+SERVICE_FILE="/etc/systemd/system/hysteria.service"
+
+FORCE_REINSTALL=0
+FORCE_CONFIG=0
+DO_REMOVE=0
+
+log()  { echo -e "[*] $*"; }
+ok()   { echo -e "[+] $*"; }
+warn() { echo -e "[!] $*"; }
+die()  { echo -e "[x] $*" >&2; exit 1; }
+
+need_root() {
+  [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "Run as root."
+}
+
+has() { command -v "$1" >/dev/null 2>&1; }
+
+pm_install() {
+  local pkgs=("$@")
+  if has apt-get; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" >/dev/null 2>&1
+  elif has apt; then
+    DEBIAN_FRONTEND=noninteractive apt update -y >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt install -y "${pkgs[@]}" >/dev/null 2>&1
+  elif has yum; then
+    yum -y install "${pkgs[@]}"
+  elif has dnf; then
+    dnf -y install "${pkgs[@]}"
+  elif has pacman; then
+    pacman -Sy --noconfirm "${pkgs[@]}"
+  else
+    die "No supported package manager found. Install manually: ${pkgs[*]}"
+  fi
+}
+
+ensure_deps() {
+  has curl    || pm_install curl
+  has openssl || pm_install openssl
+  has iptables || pm_install iptables
+  has ss || pm_install iproute2 || true
+}
+
+arch_map() {
+  local m
+  m="$(uname -m)"
+  case "$m" in
+    x86_64|amd64) echo "amd64" ;;
+    aarch64|arm64) echo "arm64" ;;
+    armv7l|armv7|arm) echo "arm" ;;
+    i386|i686) echo "386" ;;
+    *) die "Unsupported arch: $m" ;;
+  esac
+}
+
+download_hysteria_v1() {
+  local arch url tmp
+  arch="$(arch_map)"
+  url="https://github.com/apernet/hysteria/releases/download/${PIN_VERSION}/hysteria-linux-${arch}"
+  tmp="$(mktemp -p /tmp hysteria.XXXXXX)"
+  log "Download Hysteria v1 legacy ${PIN_VERSION} (${arch})"
+  curl -fsSL --retry 5 --retry-delay 2 -o "$tmp" "$url" || die "Download failed"
+  install -Dm755 "$tmp" "$HYSTERIA_BIN"
+  rm -f "$tmp"
+  hash -r || true
+}
+
+is_v2_binary() {
+  # v2 prints big banner or supports `version` command; v1 supports `-v`
+  if "$HYSTERIA_BIN" version >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+ensure_hysteria_v1() {
+  if [[ -x "$HYSTERIA_BIN" && $FORCE_REINSTALL -eq 0 ]]; then
+    if is_v2_binary; then
+      warn "Detected Hysteria v2 at $HYSTERIA_BIN. Replacing with v1 legacy..."
+      FORCE_REINSTALL=1
+    fi
+  fi
+
+  if [[ ! -x "$HYSTERIA_BIN" || $FORCE_REINSTALL -eq 1 ]]; then
+    download_hysteria_v1
+  fi
+
+  local v
+  v="$("$HYSTERIA_BIN" -v 2>/dev/null || true)"
+  echo "$v" | grep -qi "^hysteria version v1" || die "Binary is not v1 legacy. Output: $v"
+  ok "Binary OK: $v"
+}
+
+backup_file() {
+  local f="$1"
+  [[ -f "$f" ]] || return 0
+  local ts
+  ts="$(date +%Y%m%d-%H%M%S)"
+  cp -a "$f" "${f}.bak.${ts}"
+  warn "Backup: ${f}.bak.${ts}"
+}
+
+write_config_v1() {
+  mkdir -p "$CONFIG_DIR"
+  backup_file "$CONFIG_FILE"
+  cat > "$CONFIG_FILE" <<EOF
+{
+  "listen": ":${LISTEN_PORT}",
+  "cert": "${CERT_FILE}",
+  "key": "${KEY_FILE}",
+  "up_mbps": ${UP_MBPS},
+  "down_mbps": ${DOWN_MBPS},
+  "obfs": "${OBFS}",
+  "auth": {
+    "mode": "password",
+    "config": {
+      "password": "${PASSWORD}"
+    }
+  }
+}
+EOF
+  ok "Config written: $CONFIG_FILE"
+}
+
+ensure_cert() {
+  mkdir -p "$CONFIG_DIR"
+  if [[ -s "$CERT_FILE" && -s "$KEY_FILE" ]]; then
+    ok "Cert exists: $CERT_FILE"
+    return 0
+  fi
+  log "Generating self-signed cert..."
+  # Keep it simple: generate single cert/key pair
+  openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
+    -keyout "$KEY_FILE" -out "$CERT_FILE" \
+    -subj "/C=CN/ST=GD/L=SZ/O=Hysteria, Inc./CN=${DOMAIN}" >/dev/null 2>&1
+  chmod 600 "$KEY_FILE"
+  ok "Cert generated"
+}
+
+write_systemd() {
+  backup_file "$SERVICE_FILE"
+  cat > "$SERVICE_FILE" <<EOF
+[Unit]
+Description=xsocks-udp (Hysteria v1 legacy)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=${CONFIG_DIR}
+ExecStart=${HYSTERIA_BIN} server -c ${CONFIG_FILE}
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  ok "Service written: $SERVICE_FILE"
+}
+
+enable_forwarding_sysctl() {
+  mkdir -p /etc/sysctl.d
+  cat > /etc/sysctl.d/99-hysteria-forward.conf <<'EOF'
+net.ipv4.ip_forward=1
+net.ipv4.conf.all.rp_filter=0
+EOF
+  sysctl -p /etc/sysctl.d/99-hysteria-forward.conf >/dev/null 2>&1 || true
+}
+
+default_iface() {
+  ip -4 route list default 2>/dev/null | awk '{print $5; exit}'
+}
+
+ensure_nat_rule() {
+  local dev
+  dev="$(default_iface)"
+  [[ -n "$dev" ]] || die "Cannot detect default interface"
+  log "Setting UDP forward ${FORWARD_FROM}-${FORWARD_TO} -> :${LISTEN_PORT} (iface $dev)"
+
+  # DNAT to local port (port-only destination)
+  if iptables -t nat -C PREROUTING -i "$dev" -p udp --dport "${FORWARD_FROM}:${FORWARD_TO}" -j DNAT --to-destination ":${LISTEN_PORT}" 2>/dev/null; then
+    ok "NAT rule exists"
+  else
+    iptables -t nat -A PREROUTING -i "$dev" -p udp --dport "${FORWARD_FROM}:${FORWARD_TO}" -j DNAT --to-destination ":${LISTEN_PORT}"
+    ok "NAT rule added"
+  fi
+
+  # Save rules best-effort (don't fail install if missing)
+  if has netfilter-persistent; then
+    netfilter-persistent save >/dev/null 2>&1 || true
+  elif has iptables-save; then
+    mkdir -p /etc/iptables || true
+    iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+  fi
+}
+
+start_service() {
+  systemctl daemon-reload
+  systemctl enable hysteria >/dev/null 2>&1 || true
+  systemctl restart hysteria
+  sleep 0.5
+  systemctl --no-pager --full status hysteria || true
+  if systemctl is-active --quiet hysteria; then
+    ok "Service running"
+  else
+    warn "Service not running. Show logs:"
+    journalctl -u hysteria -n 50 --no-pager || true
+    exit 1
+  fi
+}
+
+remove_all() {
+  warn "Removing hysteria (service + binary). Config kept at ${CONFIG_DIR}."
+  systemctl stop hysteria 2>/dev/null || true
+  systemctl disable hysteria 2>/dev/null || true
+  rm -f "$SERVICE_FILE"
+  systemctl daemon-reload 2>/dev/null || true
+  rm -f "$HYSTERIA_BIN"
+  ok "Removed."
+}
+
+usage() {
+  cat <<EOF
+Usage:
+  $0                 Install / fix (v1 legacy pinned ${PIN_VERSION})
+  $0 --force         Force reinstall binary
+  $0 --force-config  Overwrite config.json (backs up first)
+  $0 --remove        Remove service + binary (keeps /etc/hysteria)
+Env overrides:
+  DOMAIN, LISTEN_PORT, FORWARD_FROM, FORWARD_TO, OBFS, PASSWORD, UP_MBPS, DOWN_MBPS, PIN_VERSION
+EOF
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --force) FORCE_REINSTALL=1 ;;
+      --force-config) FORCE_CONFIG=1 ;;
+      --remove) DO_REMOVE=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "Unknown arg: $1" ;;
+    esac
+    shift
+  done
+}
+
+main() {
+  parse_args "$@"
+  need_root
+  ensure_deps
+
+  if [[ $DO_REMOVE -eq 1 ]]; then
+    remove_all
+    exit 0
+  fi
+
+  ensure_hysteria_v1
+
+  # Always ensure config is v1-valid: overwrite if missing OR forced
+  if [[ ! -f "$CONFIG_FILE" || $FORCE_CONFIG -eq 1 ]]; then
+    write_config_v1
+  else
+    ok "Config exists, keep: $CONFIG_FILE (use --force-config to overwrite)"
+  fi
+
+  ensure_cert
+  enable_forwarding_sysctl
+  ensure_nat_rule
+  write_systemd
+  start_service
+
+  echo
+  ok "DONE"
+  echo "Listen UDP :${LISTEN_PORT}"
+  echo "Forward UDP ${FORWARD_FROM}-${FORWARD_TO} -> :${LISTEN_PORT}"
+  echo "Auth password: ${PASSWORD}"
+  echo "OBFS: ${OBFS}"
+}
+
+main "$@"
